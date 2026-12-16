@@ -7,7 +7,8 @@ Production-quality repository for **genuine pretraining from randomly initialize
 ## 1. Project Overview
 
 - **Model Name:** `Optimus`
-- **Pretrained Weights (Hugging Face):** [`SeifElden2342532/optimus-200m`](https://huggingface.co/SeifElden2342532/optimus-200m)
+- **Pretrained Base Weights (Hugging Face):** [`SeifElden2342532/optimus-200m`](https://huggingface.co/SeifElden2342532/optimus-200m)
+- **Instruct SFT Weights (Hugging Face):** [`SeifElden2342532/optimus-200m-instruct`](https://huggingface.co/SeifElden2342532/optimus-200m-instruct)
 - **Training Paradigm:** Pretraining from scratch (random Gaussian initialization; zero pretrained weights, zero LoRA/fine-tuning)
 - **Dataset:** `HuggingFaceFW/fineweb-edu`, configuration `sample-10BT`
 - **Token Budget:** `4,000,000,000` training tokens + `50,000,000` validation tokens (`4,050,000,000` total)
@@ -369,10 +370,23 @@ hf upload SeifElden2342532/optimus-200m ./outputs/hf_optimus_200m .
 - **Chat Template:** Installs a matching Jinja2 `chat_template` on the tokenizer so `tokenizer.apply_chat_template(...)` works out of the box after export.
 - **Supported Sources:** Defaults to `HuggingFaceTB/smoltalk` (`all`, 50,000 examples, 2 epochs, `lr = 3e-5`), and also supports `yahma/alpaca-cleaned` or custom `.jsonl` datasets.
 
+### Achieved Instruct SFT Results (`HuggingFaceTB/smoltalk` on H100)
+
+| Metric | Observed Value |
+|---|---|
+| Base Checkpoint | `/outputs/hf_optimus_200m` (`SeifElden2342532/optimus-200m`) |
+| Dataset (`all` config) | `50,000` train / `1,000` val conversations (`2` epochs, `1,562` steps) |
+| Tokens Seen / Supervised | `83,730,376` total / `61,458,138` assistant+EOS tokens |
+| Baseline -> Final SFT Val Loss | `2.4488` -> **`1.8644`** |
+| Final SFT Val Perplexity | **`6.45`** (`6.4520`) |
+| Final Train Loss | `1.9462` |
+| Elapsed Time / Cost | `1,431.0 s` (`23.85 min`) / **`$1.76`** |
+| HF Export (`bfloat16`) | Verified reload + `chat_template` (`200,910,848` params) |
+
 ### Run Instruct SFT on Modal (H100)
 
 ```bash
-# Default: fine-tunes on 50k SmolTalk examples (~5-10 min)
+# Default: fine-tunes on 50k SmolTalk examples (~24 min)
 modal run modal_app.py::sft
 
 # Or explicitly start from the published Hugging Face repo or Alpaca dataset
@@ -384,10 +398,10 @@ modal run modal_app.py::sft --base-model SeifElden2342532/optimus-200m --dataset
 **Windows PowerShell:**
 ```powershell
 modal volume get optimus-outputs hf_optimus_200m_instruct .\outputs
-modal volume get optimus-outputs sft\sft_report.json .\outputs\sft_report.json
-modal volume get optimus-outputs sft\sft_samples.txt .\outputs\sft_samples.txt
+modal volume get optimus-outputs sft/sft_report.json .\outputs\sft_report.json
+modal volume get optimus-outputs sft/sft_samples.txt .\outputs\sft_samples.txt
 
-hf upload <your-hf-username>/optimus-200m-instruct .\outputs\hf_optimus_200m_instruct .
+hf upload SeifElden2342532/optimus-200m-instruct .\outputs\hf_optimus_200m_instruct .
 ```
 
 **Linux:**
@@ -396,7 +410,7 @@ modal volume get optimus-outputs hf_optimus_200m_instruct ./outputs
 modal volume get optimus-outputs sft/sft_report.json ./outputs/sft_report.json
 modal volume get optimus-outputs sft/sft_samples.txt ./outputs/sft_samples.txt
 
-hf upload <your-hf-username>/optimus-200m-instruct ./outputs/hf_optimus_200m_instruct .
+hf upload SeifElden2342532/optimus-200m-instruct ./outputs/hf_optimus_200m_instruct .
 ```
 
 ### Inference with `apply_chat_template`
@@ -405,7 +419,7 @@ hf upload <your-hf-username>/optimus-200m-instruct ./outputs/hf_optimus_200m_ins
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model_id = "./outputs/hf_optimus_200m_instruct"
+model_id = "SeifElden2342532/optimus-200m-instruct"  # or "./outputs/hf_optimus_200m_instruct"
 tok = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
 
