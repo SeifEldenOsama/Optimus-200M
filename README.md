@@ -41,8 +41,9 @@ llama-200m/
 ├── model.py           # Optimus Transformer (RMSNorm, RoPE, SDPA causal MHA/GQA, SwiGLU, tied head)
 ├── prepare_data.py    # Streaming FineWeb-Edu pipeline, uint16 atomic shards, ShardedTokenDataset (memmap)
 ├── train.py           # BF16 + torch.compile + fused AdamW loop, 20-min atomic ckpts, dry-run, cost guard
-├── modal_app.py       # Modal Volumes (/data, /checkpoints, /outputs), CPU prep, H100 train/eval + CLI
+├── modal_app.py       # Modal Volumes (/data, /checkpoints, /outputs), CPU prep, H100 train/eval/sft + CLI
 ├── eval.py            # Checkpoint eval, PPL, 10-prompt generation, verified HF LlamaForCausalLM export
+├── sft.py             # Optional full-parameter Instruct SFT (SmolTalk/Alpaca, prompt masking, chat_template)
 ├── requirements.txt   # Pinned Python dependencies
 ├── .gitignore
 ├── README.md
@@ -357,3 +358,70 @@ hf upload SeifElden2342532/optimus-200m ./outputs/hf_optimus_200m .
 - **`torch.compile` slow first step:** Step 1 includes Inductor graph compilation (~30–90s on H100). Throughput and MFU metrics exclude the initial warmup steps. Pass `--no-compile` only for debugging.
 - **Local Windows NumPy / PyTorch ABI warning (`_ARRAY_API not found`):** Ensure `numpy<2` is installed when using `torch<=2.4` locally (`pip install "numpy>=1.26.4,<2.0"`), or upgrade to `torch>=2.5.1` (the Modal Linux container pins `torch==2.6.0` + `numpy>=1.26.4,<2.2`).
 - **FineWeb-Edu streaming timeout:** `prepare_data.py` automatically retries up to 10 times with exponential backoff and resumes from `docs_seen` without duplicating committed shards. Simply re-run `modal run modal_app.py::prepare_data` if an entire job fails.
+
+---
+
+## 15. Optional Instruct Tuning (Supervised Fine-Tuning / SFT)
+
+[`sft.py`](sft.py) and `modal_app.py::sft` convert the pretrained base model into an **Instruct / Chat** model without modifying any pretraining checkpoints, datasets, or base exports (SFT outputs are isolated under `checkpoints/sft/`, `outputs/sft/`, and `outputs/hf_optimus_200m_instruct/`):
+
+- **Prompt & Padding Masking:** Masks system/user turns and padding with `labels = -100`, computing loss only on assistant tokens and the `<|endoftext|>` stop token (`50,256`).
+- **Chat Template:** Installs a matching Jinja2 `chat_template` on the tokenizer so `tokenizer.apply_chat_template(...)` works out of the box after export.
+- **Supported Sources:** Defaults to `HuggingFaceTB/smoltalk` (`all`, 50,000 examples, 2 epochs, `lr = 3e-5`), and also supports `yahma/alpaca-cleaned` or custom `.jsonl` datasets.
+
+### Run Instruct SFT on Modal (H100)
+
+```bash
+# Default: fine-tunes on 50k SmolTalk examples (~5-10 min)
+modal run modal_app.py::sft
+
+# Or explicitly start from the published Hugging Face repo or Alpaca dataset
+modal run modal_app.py::sft --base-model SeifElden2342532/optimus-200m --dataset-name yahma/alpaca-cleaned
+```
+
+### Download & Upload the Instruct Model
+
+**Windows PowerShell:**
+```powershell
+modal volume get optimus-outputs hf_optimus_200m_instruct .\outputs
+modal volume get optimus-outputs sft\sft_report.json .\outputs\sft_report.json
+modal volume get optimus-outputs sft\sft_samples.txt .\outputs\sft_samples.txt
+
+hf upload <your-hf-username>/optimus-200m-instruct .\outputs\hf_optimus_200m_instruct .
+```
+
+**Linux:**
+```bash
+modal volume get optimus-outputs hf_optimus_200m_instruct ./outputs
+modal volume get optimus-outputs sft/sft_report.json ./outputs/sft_report.json
+modal volume get optimus-outputs sft/sft_samples.txt ./outputs/sft_samples.txt
+
+hf upload <your-hf-username>/optimus-200m-instruct ./outputs/hf_optimus_200m_instruct .
+```
+
+### Inference with `apply_chat_template`
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_id = "./outputs/hf_optimus_200m_instruct"
+tok = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
+
+messages = [{"role": "user", "content": "What is the capital of Egypt?"}]
+prompt = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+inputs = tok(prompt, add_special_tokens=False, return_tensors="pt").to(model.device)
+
+with torch.no_grad():
+    out = model.generate(
+        **inputs,
+        max_new_tokens=128,
+        temperature=0.7,
+        top_k=50,
+        top_p=0.9,
+        repetition_penalty=1.12,
+        do_sample=True,
+    )
+print(tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+```

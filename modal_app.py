@@ -342,6 +342,96 @@ def evaluate_remote(
 
 
 # ---------------------------------------------------------------------------
+# Function D: Supervised Fine-Tuning (Instruct) - non-destructive to pretrain
+# ---------------------------------------------------------------------------
+
+@app.function(
+    image=image,
+    gpu="H100!",
+    cpu=8.0,
+    memory=32_768,
+    timeout=14_400,
+    retries=modal.Retries(
+        max_retries=1,
+        backoff_coefficient=2.0,
+        initial_delay=5.0,
+    ),
+    volumes={
+        CKPT_MOUNT: ckpt_vol,
+        OUTPUT_MOUNT: out_vol,
+    },
+)
+def sft_remote(
+    base_model: str = "auto",
+    dataset_name: str = "HuggingFaceTB/smoltalk",
+    dataset_config: str = "all",
+    max_samples: int = 50_000,
+    val_samples: int = 1_000,
+    epochs: int = 2,
+    max_steps: int = 0,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 8,
+    learning_rate: float = 3e-5,
+    min_lr: float = 3e-6,
+    max_seq_len: int = 2_048,
+    export_dtype: str = "bfloat16",
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Fine-tune pretrained Optimus-200M into an Instruct model on Modal."""
+    import sys
+
+    if REMOTE_REPO_DIR not in sys.path:
+        sys.path.insert(0, REMOTE_REPO_DIR)
+
+    from sft import SFTConfig, run_sft
+
+    ckpt_vol.reload()
+    out_vol.reload()
+
+    resolved_base = base_model
+    if resolved_base == "auto":
+        hf_pretrained_dir = Path(OUTPUT_MOUNT) / "hf_optimus_200m"
+        final_pt = Path(CKPT_MOUNT) / "ckpt_step_0007630.pt"
+        if (hf_pretrained_dir / "config.json").exists():
+            resolved_base = str(hf_pretrained_dir)
+        elif final_pt.exists():
+            resolved_base = str(final_pt)
+        else:
+            resolved_base = "SeifElden2342532/optimus-200m"
+
+    ds_cfg = None if dataset_config.lower() in {"", "none"} else dataset_config
+    if dataset_name == "yahma/alpaca-cleaned" and dataset_config == "all":
+        ds_cfg = None
+
+    def _commit_sft() -> None:
+        ckpt_vol.commit()
+        out_vol.commit()
+
+    cfg = SFTConfig(
+        base_model=resolved_base,
+        dataset_name=dataset_name,
+        dataset_config=ds_cfg,
+        max_samples=max_samples,
+        val_samples=val_samples,
+        max_seq_len=max_seq_len,
+        epochs=epochs,
+        max_steps=max_steps,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        learning_rate=learning_rate,
+        min_lr=min_lr,
+        checkpoint_dir=str(Path(CKPT_MOUNT) / "sft"),
+        output_dir=str(Path(OUTPUT_MOUNT) / "sft"),
+        export_dir=str(Path(OUTPUT_MOUNT) / "hf_optimus_200m_instruct"),
+        export_dtype=export_dtype,
+        seed=seed,
+    )
+    report = run_sft(cfg, on_commit=_commit_sft)
+    _commit_sft()
+    return report
+
+
+# ---------------------------------------------------------------------------
 # Local CLI entrypoints (safe, explicit actions)
 # ---------------------------------------------------------------------------
 
@@ -514,5 +604,38 @@ def evaluate(
         top_p=top_p,
         export_dtype=export_dtype,
         skip_export=skip_export,
+    )
+    print(json.dumps(report, indent=2))
+
+
+@app.local_entrypoint()
+def sft(
+    base_model: str = "auto",
+    dataset_name: str = "HuggingFaceTB/smoltalk",
+    dataset_config: str = "all",
+    max_samples: int = 50_000,
+    val_samples: int = 1_000,
+    epochs: int = 2,
+    max_steps: int = 0,
+    micro_batch_size: int = 8,
+    grad_accum_steps: int = 8,
+    learning_rate: float = 3e-5,
+    min_lr: float = 3e-6,
+    export_dtype: str = "bfloat16",
+) -> None:
+    """Fine-tune Optimus-200M into an Instruct model and save to /outputs/hf_optimus_200m_instruct."""
+    report = sft_remote.remote(
+        base_model=base_model,
+        dataset_name=dataset_name,
+        dataset_config=dataset_config,
+        max_samples=max_samples,
+        val_samples=val_samples,
+        epochs=epochs,
+        max_steps=max_steps,
+        micro_batch_size=micro_batch_size,
+        grad_accum_steps=grad_accum_steps,
+        learning_rate=learning_rate,
+        min_lr=min_lr,
+        export_dtype=export_dtype,
     )
     print(json.dumps(report, indent=2))
