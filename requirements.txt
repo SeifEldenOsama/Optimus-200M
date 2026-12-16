@@ -1,0 +1,21 @@
+# Core ML stack (compatible with NVIDIA H100 SXM5, BF16, SDPA, torch.compile)
+# Note: On local machines without CUDA, install the matching PyTorch wheel first.
+torch>=2.5.1,<2.8
+numpy>=1.26.4,<2.2
+
+# Tokenizer & dataset streaming
+tiktoken>=0.8.0
+datasets>=3.0.0,<4.0.0
+huggingface_hub>=0.26.0
+pyarrow>=17.0.0
+
+# Evaluation & Hugging Face export
+transformers>=4.46.0,<5.0.0
+safetensors>=0.4.5
+
+# Cloud infrastructure
+modal>=1.0.0
+
+# Utilities & testing
+tqdm>=4.66.0
+pytest>=8.0.0
