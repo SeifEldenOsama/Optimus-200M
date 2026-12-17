@@ -368,25 +368,26 @@ hf upload SeifElden2342532/optimus-200m ./outputs/hf_optimus_200m .
 
 - **Prompt & Padding Masking:** Masks system/user turns and padding with `labels = -100`, computing loss only on assistant tokens and the `<|endoftext|>` stop token (`50,256`).
 - **Chat Template:** Installs a matching Jinja2 `chat_template` on the tokenizer so `tokenizer.apply_chat_template(...)` works out of the box after export.
-- **Supported Sources:** Defaults to `HuggingFaceTB/smoltalk` (`all`, 50,000 examples, 2 epochs, `lr = 3e-5`), and also supports `yahma/alpaca-cleaned` or custom `.jsonl` datasets.
+- **Supported Sources:** Defaults to `HuggingFaceTB/smoltalk` (`all`, 50,000 examples, 2 epochs, `lr = 3e-5`) explicitly mixed with `everyday-conversations` (`×3` upsampled train split for multi-turn greetings & casual chat, held out cleanly from validation). Also supports `yahma/alpaca-cleaned`, `--no-everyday`, `--everyday-repeat`, and custom `.jsonl` datasets.
 
-### Achieved Instruct SFT Results (`HuggingFaceTB/smoltalk` on H100)
+### Achieved Instruct SFT Results (`HuggingFaceTB/smoltalk` `all` + `everyday-conversations` on H100)
 
 | Metric | Observed Value |
 |---|---|
 | Base Checkpoint | `/outputs/hf_optimus_200m` (`SeifElden2342532/optimus-200m`) |
-| Dataset (`all` config) | `50,000` train / `1,000` val conversations (`2` epochs, `1,562` steps) |
-| Tokens Seen / Supervised | `83,730,376` total / `61,458,138` assistant+EOS tokens |
-| Baseline -> Final SFT Val Loss | `2.4488` -> **`1.8644`** |
-| Final SFT Val Perplexity | **`6.45`** (`6.4520`) |
-| Final Train Loss | `1.9462` |
-| Elapsed Time / Cost | `1,431.0 s` (`23.85 min`) / **`$1.76`** |
+| Dataset Mixture | `50,000` train / `1,000` val (`all` + `2,147` unique `everyday-conversations` ×`3` -> `6,441` train, `113` val) |
+| Schedule | `2` epochs (`1,562` / `1,564` steps, global batch `64`) |
+| Tokens Seen / Supervised | `75,542,250` total / `54,970,087` assistant+EOS tokens |
+| Baseline -> Final SFT Val Loss | `2.4498` -> **`1.8753`** |
+| Final SFT Val Perplexity | **`6.52`** (`6.5226`) |
+| Final Train Loss | `1.9500` |
+| Elapsed Time / Cost | `1,132.5 s` (`18.87 min`) / **`$1.38`** |
 | HF Export (`bfloat16`) | Verified reload + `chat_template` (`200,910,848` params) |
 
 ### Run Instruct SFT on Modal (H100)
 
 ```bash
-# Default: fine-tunes on 50k SmolTalk examples (~24 min)
+# Default: fine-tunes on 50k SmolTalk (all + everyday-conversations x3, ~19 min)
 modal run modal_app.py::sft
 
 # Or explicitly start from the published Hugging Face repo or Alpaca dataset
@@ -397,18 +398,18 @@ modal run modal_app.py::sft --base-model SeifElden2342532/optimus-200m --dataset
 
 **Windows PowerShell:**
 ```powershell
-modal volume get optimus-outputs hf_optimus_200m_instruct .\outputs
-modal volume get optimus-outputs sft/sft_report.json .\outputs\sft_report.json
-modal volume get optimus-outputs sft/sft_samples.txt .\outputs\sft_samples.txt
+modal volume get --force optimus-outputs hf_optimus_200m_instruct .\outputs
+modal volume get --force optimus-outputs sft/sft_report.json .\outputs\sft_report.json
+modal volume get --force optimus-outputs sft/sft_samples.txt .\outputs\sft_samples.txt
 
 hf upload SeifElden2342532/optimus-200m-instruct .\outputs\hf_optimus_200m_instruct .
 ```
 
 **Linux:**
 ```bash
-modal volume get optimus-outputs hf_optimus_200m_instruct ./outputs
-modal volume get optimus-outputs sft/sft_report.json ./outputs/sft_report.json
-modal volume get optimus-outputs sft/sft_samples.txt ./outputs/sft_samples.txt
+modal volume get --force optimus-outputs hf_optimus_200m_instruct ./outputs
+modal volume get --force optimus-outputs sft/sft_report.json ./outputs/sft_report.json
+modal volume get --force optimus-outputs sft/sft_samples.txt ./outputs/sft_samples.txt
 
 hf upload SeifElden2342532/optimus-200m-instruct ./outputs/hf_optimus_200m_instruct .
 ```

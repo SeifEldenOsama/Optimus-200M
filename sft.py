@@ -63,6 +63,7 @@ OPTIMUS_CHAT_TEMPLATE: str = (
 )
 
 DEFAULT_INSTRUCT_PROMPTS: List[List[Dict[str, str]]] = [
+    [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "How are you?"}],
     [{"role": "user", "content": "What is the capital of Egypt?"}],
     [{"role": "user", "content": "Explain how photosynthesis converts sunlight into chemical energy in 3 bullet points."}],
     [{"role": "user", "content": "Why does a hash table achieve O(1) average lookup time?"}],
@@ -88,6 +89,17 @@ class SFTConfig:
     max_samples: int = 50_000
     val_samples: int = 1_000
     max_seq_len: int = 2_048
+
+    # Optional conversational mixture (prevents rare subsets like everyday-conversations
+    # from being starved when subsampling a large 1M+ mixture).
+    include_everyday: bool = True
+    everyday_dataset_name: str = "HuggingFaceTB/smoltalk"
+    everyday_dataset_config: Optional[str] = "everyday-conversations"
+    everyday_split: str = "train"
+    everyday_local_path: Optional[str] = None
+    everyday_max_samples: int = 0       # 0 = load all (~2.26k rows)
+    everyday_repeat: int = 3            # Upsample everyday_train in mixture (~13% at 50k total)
+    everyday_val_ratio: float = 0.05    # Held out cleanly BEFORE upsampling
 
     # Optimization (conservative full-parameter SFT)
     epochs: int = 2
@@ -281,11 +293,18 @@ def encode_messages_for_sft(
 # Dataset loading & length-bucketed collation
 # ---------------------------------------------------------------------------
 
-def _iter_raw_sft_records(cfg: SFTConfig) -> Iterable[Dict[str, Any]]:
-    if cfg.dataset_name == "local" or cfg.local_path:
-        if not cfg.local_path:
+def _iter_dataset_records(
+    dataset_name: str,
+    dataset_config: Optional[str],
+    split: str,
+    local_path: Optional[str],
+    target_records: int,
+    seed: int,
+) -> Iterable[Dict[str, Any]]:
+    if dataset_name == "local" or local_path:
+        if not local_path:
             raise ValueError("local_path is required when dataset_name='local'")
-        p = Path(cfg.local_path)
+        p = Path(local_path)
         if not p.exists():
             raise FileNotFoundError(f"Local SFT dataset not found: {p}")
         with open(p, "r", encoding="utf-8") as f:
@@ -297,67 +316,191 @@ def _iter_raw_sft_records(cfg: SFTConfig) -> Iterable[Dict[str, Any]]:
 
     from datasets import load_dataset
 
-    # Use streaming when subsampling so large mixtures like smoltalk (1M rows)
-    # don't download every parquet shard unnecessarily.
-    total_needed = cfg.max_samples + cfg.val_samples if cfg.max_samples > 0 else 0
-    use_streaming = total_needed > 0
+    use_streaming = target_records > 0
     ds_kwargs: Dict[str, Any] = {
-        "path": cfg.dataset_name,
-        "split": cfg.dataset_split,
+        "path": dataset_name,
+        "split": split,
         "streaming": use_streaming,
     }
-    if cfg.dataset_config:
-        ds_kwargs["name"] = cfg.dataset_config
+    if dataset_config:
+        ds_kwargs["name"] = dataset_config
 
     ds = load_dataset(**ds_kwargs)
     if use_streaming:
-        # Shuffle within an initial buffer for mixture diversity without downloading everything.
-        ds = ds.shuffle(seed=cfg.seed, buffer_size=min(20_000, max(2_000, total_needed)))
+        ds = ds.shuffle(seed=seed, buffer_size=min(20_000, max(2_000, target_records)))
     for row in ds:
         yield row
 
 
-def load_sft_splits(
-    cfg: SFTConfig,
-    tokenizer: Any,
-) -> Tuple[List[Dict[str, List[int]]], List[Dict[str, List[int]]]]:
-    """Tokenize and deterministically split SFT examples into train and val."""
-    t0 = time.time()
-    target_total = (cfg.max_samples + cfg.val_samples) if cfg.max_samples > 0 else None
+def _iter_raw_sft_records(cfg: SFTConfig) -> Iterable[Dict[str, Any]]:
+    total_needed = cfg.max_samples + cfg.val_samples if cfg.max_samples > 0 else 0
+    return _iter_dataset_records(
+        dataset_name=cfg.dataset_name,
+        dataset_config=cfg.dataset_config,
+        split=cfg.dataset_split,
+        local_path=cfg.local_path,
+        target_records=total_needed,
+        seed=cfg.seed,
+    )
 
+
+def _should_mix_everyday(cfg: SFTConfig) -> bool:
+    if not cfg.include_everyday or cfg.everyday_repeat <= 0:
+        return False
+    if cfg.everyday_local_path:
+        return True
+    # Keep local/offline datasets self-contained unless everyday_local_path is set.
+    if cfg.dataset_name == "local" or cfg.local_path:
+        return False
+    # Do not duplicate if the primary dataset is already everyday-conversations.
+    if (
+        cfg.dataset_name == cfg.everyday_dataset_name
+        and cfg.dataset_config == cfg.everyday_dataset_config
+    ):
+        return False
+    return True
+
+
+def _encode_stream(
+    records: Iterable[Dict[str, Any]],
+    tokenizer: Any,
+    max_seq_len: int,
+    limit: Optional[int],
+) -> Tuple[List[Dict[str, List[int]]], int, int]:
     encoded: List[Dict[str, List[int]]] = []
     seen = 0
     skipped = 0
-
-    for raw in _iter_raw_sft_records(cfg):
+    for raw in records:
         seen += 1
         msgs = extract_messages(raw)
         if msgs is None:
             skipped += 1
             continue
-        item = encode_messages_for_sft(msgs, tokenizer=tokenizer, max_seq_len=cfg.max_seq_len)
+        item = encode_messages_for_sft(msgs, tokenizer=tokenizer, max_seq_len=max_seq_len)
         if item is None:
             skipped += 1
             continue
         encoded.append(item)
-        if target_total is not None and len(encoded) >= target_total:
+        if limit is not None and limit > 0 and len(encoded) >= limit:
             break
+    return encoded, seen, skipped
 
-    if len(encoded) < 2:
+
+def load_sft_splits(
+    cfg: SFTConfig,
+    tokenizer: Any,
+    stats_out: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, List[int]]], List[Dict[str, List[int]]]]:
+    """Tokenize, mix optional everyday-conversations, and split train/val cleanly."""
+    t0 = time.time()
+    target_total = (cfg.max_samples + cfg.val_samples) if cfg.max_samples > 0 else None
+
+    primary_encoded, seen, skipped = _encode_stream(
+        _iter_raw_sft_records(cfg),
+        tokenizer=tokenizer,
+        max_seq_len=cfg.max_seq_len,
+        limit=target_total,
+    )
+    if len(primary_encoded) < 2:
         raise RuntimeError(
-            f"Too few valid SFT examples loaded ({len(encoded)} valid out of {seen} seen)."
+            f"Too few valid SFT examples loaded ({len(primary_encoded)} valid out of {seen} seen)."
         )
 
     rng = random.Random(cfg.seed)
-    rng.shuffle(encoded)
+    rng.shuffle(primary_encoded)
 
-    val_count = min(cfg.val_samples, max(1, len(encoded) // 10))
+    primary_val_count = min(cfg.val_samples, max(1, len(primary_encoded) // 10))
     if cfg.val_samples == 0:
-        val_count = 0
-    val_examples = encoded[:val_count]
-    train_examples = encoded[val_count:]
-    if cfg.max_samples > 0:
-        train_examples = train_examples[: cfg.max_samples]
+        primary_val_count = 0
+    primary_val = primary_encoded[:primary_val_count]
+    primary_train = primary_encoded[primary_val_count:]
+
+    everyday_used = False
+    ev_train_unique_count = 0
+    ev_train_repeated_count = 0
+    ev_val_count = 0
+
+    if _should_mix_everyday(cfg):
+        ev_limit = cfg.everyday_max_samples if cfg.everyday_max_samples > 0 else None
+        ev_records = _iter_dataset_records(
+            dataset_name="local" if cfg.everyday_local_path else cfg.everyday_dataset_name,
+            dataset_config=None if cfg.everyday_local_path else cfg.everyday_dataset_config,
+            split=cfg.everyday_split,
+            local_path=cfg.everyday_local_path,
+            target_records=cfg.everyday_max_samples,
+            seed=cfg.seed + 101,
+        )
+        ev_encoded, ev_seen, ev_skipped = _encode_stream(
+            ev_records, tokenizer=tokenizer, max_seq_len=cfg.max_seq_len, limit=ev_limit
+        )
+        seen += ev_seen
+        skipped += ev_skipped
+        if len(ev_encoded) >= 2:
+            ev_rng = random.Random(cfg.seed + 101)
+            ev_rng.shuffle(ev_encoded)
+
+            if cfg.val_samples > 0:
+                ev_val_cap = max(1, cfg.val_samples // 4)
+                ev_val_n = min(ev_val_cap, max(1, int(round(len(ev_encoded) * cfg.everyday_val_ratio))))
+                ev_val_n = min(ev_val_n, len(ev_encoded) - 1)
+            else:
+                ev_val_n = 0
+
+            # Split everyday-conversations BEFORE repeating so zero conversations leak into val.
+            ev_val = ev_encoded[:ev_val_n]
+            ev_train_unique = ev_encoded[ev_val_n:]
+            ev_train_repeated = ev_train_unique * cfg.everyday_repeat
+
+            if cfg.max_samples > 0 and primary_train:
+                max_ev_in_mix = max(1, cfg.max_samples // 2)
+                if len(ev_train_repeated) > max_ev_in_mix:
+                    ev_train_repeated = ev_train_repeated[:max_ev_in_mix]
+                keep_primary = max(0, cfg.max_samples - len(ev_train_repeated))
+                train_examples = primary_train[:keep_primary] + ev_train_repeated
+            elif cfg.max_samples > 0:
+                train_examples = ev_train_repeated[: cfg.max_samples]
+            else:
+                train_examples = primary_train + ev_train_repeated
+
+            if cfg.val_samples > 0:
+                keep_primary_val = max(0, cfg.val_samples - len(ev_val))
+                val_examples = primary_val[:keep_primary_val] + ev_val
+            else:
+                val_examples = []
+
+            everyday_used = True
+            ev_train_unique_count = len(ev_train_unique)
+            ev_train_repeated_count = len(ev_train_repeated)
+            ev_val_count = len(ev_val)
+            print(
+                f"[sft-data] Mixed {ev_train_unique_count:,} unique everyday-conversations "
+                f"(x{cfg.everyday_repeat} -> {ev_train_repeated_count:,} train, {ev_val_count:,} val)"
+            )
+        else:
+            train_examples = primary_train[: cfg.max_samples] if cfg.max_samples > 0 else primary_train
+            val_examples = primary_val
+    else:
+        train_examples = primary_train[: cfg.max_samples] if cfg.max_samples > 0 else primary_train
+        val_examples = primary_val
+
+    rng.shuffle(train_examples)
+    rng.shuffle(val_examples)
+
+    if stats_out is not None:
+        stats_out.update(
+            {
+                "include_everyday": everyday_used,
+                "everyday_dataset": (
+                    f"{cfg.everyday_dataset_name} ({cfg.everyday_dataset_config})"
+                    if everyday_used and not cfg.everyday_local_path
+                    else (cfg.everyday_local_path if everyday_used else None)
+                ),
+                "everyday_repeat": cfg.everyday_repeat if everyday_used else 0,
+                "everyday_train_unique": ev_train_unique_count,
+                "everyday_train_repeated": ev_train_repeated_count,
+                "everyday_val": ev_val_count,
+            }
+        )
 
     train_toks = sum(len(x["input_ids"]) for x in train_examples)
     sup_toks = sum(sum(1 for l in x["labels"] if l != -100) for x in train_examples)
@@ -749,7 +892,8 @@ def run_sft(
     model, tokenizer = load_base_model_and_tokenizer(
         cfg.base_model, torch_dtype=train_dtype, device=device
     )
-    train_examples, val_examples = load_sft_splits(cfg, tokenizer=tokenizer)
+    data_stats: Dict[str, Any] = {}
+    train_examples, val_examples = load_sft_splits(cfg, tokenizer=tokenizer, stats_out=data_stats)
 
     steps_per_epoch = max(1, math.ceil(len(train_examples) / max(cfg.global_batch_size, 1)))
     total_steps = cfg.max_steps if cfg.max_steps > 0 else (cfg.epochs * steps_per_epoch)
@@ -784,6 +928,7 @@ def run_sft(
     )
 
     metrics_path = out_dir / "sft_metrics.jsonl"
+    metrics_path.write_text("", encoding="utf-8")
     best_export_dir = ckpt_dir / "best_hf"
 
     global_step = 0
@@ -966,6 +1111,7 @@ def run_sft(
         "base_model": cfg.base_model,
         "dataset_name": cfg.dataset_name,
         "dataset_config": cfg.dataset_config,
+        **data_stats,
         "train_examples": len(train_examples),
         "val_examples": len(val_examples),
         "global_step": global_step,
@@ -1009,6 +1155,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--max-samples", type=int, default=50_000)
     p.add_argument("--val-samples", type=int, default=1_000)
     p.add_argument("--max-seq-len", type=int, default=2_048)
+    p.add_argument("--no-everyday", action="store_true", help="Disable mixing everyday-conversations")
+    p.add_argument("--everyday-repeat", type=int, default=3, help="Upsample factor for everyday-conversations")
+    p.add_argument("--everyday-local-path", type=str, default=None)
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--max-steps", type=int, default=0)
     p.add_argument("--micro-batch-size", type=int, default=8)
@@ -1044,6 +1193,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_samples=args.max_samples,
         val_samples=args.val_samples,
         max_seq_len=args.max_seq_len,
+        include_everyday=not args.no_everyday,
+        everyday_repeat=args.everyday_repeat,
+        everyday_local_path=args.everyday_local_path,
         epochs=args.epochs,
         max_steps=args.max_steps,
         micro_batch_size=args.micro_batch_size,

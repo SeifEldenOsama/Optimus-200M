@@ -21,8 +21,10 @@ from sft import (
     OPTIMUS_CHAT_TEMPLATE,
     SFTConfig,
     _collate_sft_batch,
+    _should_mix_everyday,
     encode_messages_for_sft,
     extract_messages,
+    load_sft_splits,
     run_sft,
 )
 
@@ -185,6 +187,64 @@ def test_end_to_end_sft_from_hf_export(tmp_path: Path):
     assert report["hf_export"]["reload_verified"] is True
     assert report["hf_export"]["chat_template_verified"] is True
     assert report["hf_export"]["num_parameters"] == tiny_cfg.parameter_breakdown()["total"]
+
+
+def test_everyday_mixing_rules_and_zero_leakage(tmp_path: Path):
+    # Default HF smoltalk("all") mixes everyday-conversations; local-only does not
+    assert _should_mix_everyday(SFTConfig()) is True
+    assert _should_mix_everyday(SFTConfig(include_everyday=False)) is False
+    assert _should_mix_everyday(SFTConfig(dataset_name="local", local_path="dummy.jsonl")) is False
+    assert _should_mix_everyday(SFTConfig(dataset_config="everyday-conversations")) is False
+
+    tok = _get_test_tokenizer()
+    primary_jsonl = tmp_path / "primary.jsonl"
+    everyday_jsonl = tmp_path / "everyday.jsonl"
+
+    primary_rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"Primary task {i}"},
+                {"role": "assistant", "content": f"Primary answer {i}."},
+            ]
+        }
+        for i in range(100)
+    ]
+    everyday_rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"Hi, everyday chat {i}!"},
+                {"role": "assistant", "content": f"Hello back {i}!"},
+            ]
+        }
+        for i in range(10)
+    ]
+    primary_jsonl.write_text("\n".join(json.dumps(r) for r in primary_rows), encoding="utf-8")
+    everyday_jsonl.write_text("\n".join(json.dumps(r) for r in everyday_rows), encoding="utf-8")
+
+    cfg = SFTConfig(
+        dataset_name="local",
+        local_path=str(primary_jsonl),
+        everyday_local_path=str(everyday_jsonl),
+        include_everyday=True,
+        everyday_repeat=3,
+        everyday_val_ratio=0.20,  # 2 everyday val, 8 everyday train * 3 = 24
+        max_samples=80,
+        val_samples=8,
+        max_seq_len=128,
+    )
+    stats = {}
+    train_ex, val_ex = load_sft_splits(cfg, tokenizer=tok, stats_out=stats)
+    assert stats["include_everyday"] is True
+    assert stats["everyday_val"] == 2
+    assert stats["everyday_train_unique"] == 8
+    assert stats["everyday_train_repeated"] == 24
+    assert len(train_ex) == 80
+    assert len(val_ex) == 8
+
+    # Crucial: zero overlap between train and val conversations even after upsampling!
+    train_texts = {tok.decode(ex["input_ids"]) for ex in train_ex}
+    val_texts = {tok.decode(ex["input_ids"]) for ex in val_ex}
+    assert train_texts.isdisjoint(val_texts)
 
 
 def test_modal_app_has_sft_without_breaking_pretrain():
